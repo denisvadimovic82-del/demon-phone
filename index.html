@@ -96,7 +96,19 @@ try {
     shots = JSON.parse(localStorage.getItem(GKEY)) || [];
 }
 catch (e) { }
-function album() { const l = shots.slice(-12); for (;;) {
+const idb = (mode, fn) => new Promise(ok => { try {
+    const rq = indexedDB.open('abyss2_db', 1);
+    rq.onupgradeneeded = () => rq.result.createObjectStore('k');
+    rq.onerror = () => ok(null);
+    rq.onsuccess = () => { try {
+        const t = rq.result.transaction('k', mode), r = fn(t.objectStore('k'));
+        t.oncomplete = () => ok(r ? r.result : true);
+        t.onerror = t.onabort = () => ok(null);
+    }
+    catch (e) { ok(null); } };
+}
+catch (e) { ok(null); } });
+function album() { const l = shots.slice(-12); idb('readwrite', o => o.put(l, 'shots')); for (;;) {
     try {
         localStorage.setItem(GKEY, JSON.stringify(l));
         return;
@@ -107,6 +119,11 @@ function album() { const l = shots.slice(-12); for (;;) {
         l.shift();
     }
 } }
+idb('readonly', o => o.get('shots')).then(v => { if (Array.isArray(v) && v.length > shots.length) {
+    shots = v.slice(-12);
+    if (typeof view !== 'undefined' && view === 'gallery' && typeof gallery === 'function')
+        gallery();
+} });
 const WKEY = 'abyss2_w';
 let w = { coins: 0, inv: {}, own: [], skin: '', seen: [], h: [] };
 try {
@@ -313,7 +330,7 @@ function eyes() { if (model)
         await script('https://cdn.jsdelivr.net/npm/@tensorflow/tfjs@4.22.0/dist/tf.min.js');
         await script('https://cdn.jsdelivr.net/npm/@tensorflow-models/coco-ssd@2.2.3/dist/coco-ssd.min.js');
     } return model = await window.cocoSsd.load(); })();
-    loading = Promise.race([work, new Promise((_, no) => setTimeout(no, 45000))]).catch(e => { loading = null; throw e; });
+    loading = Promise.race([work, new Promise((_, no) => setTimeout(no, 90000))]).catch(e => { loading = null; throw e; });
 } return loading; }
 function tone(f, d, type = 'sine', v = .12, to) { if (!ac || !st.sound)
     return; const o = ac.createOscillator(), g = ac.createGain(); o.type = type; o.frequency.value = f; if (to)
@@ -525,9 +542,9 @@ try {
     window.claude && window.claude.use && window.claude.use('sample').then(x => { chatAI = x; }).catch(() => { });
 }
 catch (e) { }
-let aiPause = 0;
+let aiPause = 0, aiFails = 0;
 // Адрес твоего Cloudflare Worker (см. worker.js), например 'https://demon.<имя>.workers.dev'
-const PROXY = 'https://muddy-rice-81e0.denisvadimovic82.workers.dev/';
+const PROXY = '';
 async function aiReply(v, left) {
     const d = D[st.d || 0];
     const sys = `Ты играешь демона по имени ${d.n} в мобильной хоррор-игре «Абонент из бездны». Игрок (${st.name || 'игрок'}, ${g('парень', 'девушка')}) проклят: до твоего прихода осталось ${left} мин. Ты пишешь ему в мессенджер. Отвечай по-русски, 1–2 коротких предложения, в образе: зловеще, с чёрным юмором, и обязательно по смыслу того, что игрок написал последним. Игрок выполнил заданий: ${w.tasks || 0}, провалил: ${w.tf || 0}, фото в его галерее: ${shots.length}. Иногда ссылайся на это, но ничего не выдумывай сверх этих чисел. Без реальных угроз, без мата, без советов навредить себе. Если игрок всерьёз пишет о плохом самочувствии, выйди из образа и мягко посоветуй обратиться к близким. Верни только текст сообщения демона.`;
@@ -546,7 +563,7 @@ async function aiReply(v, left) {
                 throw e;
         }
     }
-    const ctl = new AbortController(), to = setTimeout(() => ctl.abort(), 10000);
+    const ctl = new AbortController(), to = setTimeout(() => ctl.abort(), 25000);
     try {
         const r = await fetch(PROXY, { method: 'POST', signal: ctl.signal, headers: { 'content-type': 'application/json' }, body: JSON.stringify({ system: sys, messages: hist }) });
         if (!r.ok)
@@ -582,13 +599,21 @@ async function chatSend() {
     let text = '';
     if (!aiOff && Date.now() > aiPause && (PROXY || chatAI)) {
         try {
-            text = await aiReply(v, left);
+            try {
+                text = await aiReply(v, left);
+            }
+            catch (e1) {
+                if (e1 && (e1.code === 'not_granted' || e1.code === 'images_unavailable'))
+                    throw e1;
+                text = await aiReply(v, left);
+            }
+            aiFails = 0;
         }
         catch (e) {
             if (e && (e.code === 'not_granted' || e.code === 'images_unavailable'))
                 aiOff = true;
-            else if (e && (e.code === 429 || e.code === 502 || e.name === 'AbortError'))
-                aiPause = Date.now() + 300000;
+            else if (++aiFails >= 3)
+                aiPause = Date.now() + 30000, aiFails = 0;
         }
     }
     if (!text)
@@ -874,6 +899,8 @@ function task(note) {
         return; if (Date.now() >= st.deadline)
         return fail(); Object.assign(st, genThings()); save(); task(); });
     bag.forEach(i => on('u_' + i.id, () => use(i.id)));
+    if (st.need && !window.claude)
+        (st.need[0].indexOf('ru:') === 0 ? ruEyes : eyes)().catch(() => { });
     $('f').onchange = $('g').onchange = e => e.target.files[0] && judge(e.target.files[0]);
 }
 async function prep(file) {
@@ -903,10 +930,23 @@ async function prep(file) {
         if (q % 48 == 0)
             hash += (l >> 3).toString(32);
     }
-    const blob = await new Promise(r => c.toBlob(r, 'image/jpeg', .82));
-    return { canvas: c, blob, src: c.toDataURL('image/jpeg', .6), hash, contrast: Math.sqrt(Math.max(0, b / 1024 - (a / 1024) ** 2)) };
+    const tk = Math.min(1, 480 / Math.max(c.width, c.height)), tc = document.createElement('canvas');
+    tc.width = Math.max(1, c.width * tk | 0);
+    tc.height = Math.max(1, c.height * tk | 0);
+    tc.getContext('2d').drawImage(c, 0, 0, tc.width, tc.height);
+    return { canvas: c, thumb: tc.toDataURL('image/jpeg', .65), src: c.toDataURL('image/jpeg', .6), hash, contrast: Math.sqrt(Math.max(0, b / 1024 - (a / 1024) ** 2)) };
 }
 async function judge(file) {
+    try {
+        return await judge0(file);
+    }
+    catch (e) {
+        busy = false;
+        if (st.phase === 'task')
+            task('Что-то пошло не так. Сними ещё раз, попытка не потрачена.');
+    }
+}
+async function judge0(file) {
     if (busy || st.phase !== 'task')
         return;
     if (Date.now() >= st.deadline)
@@ -982,7 +1022,7 @@ async function judge(file) {
     st.deadline = Date.now() + left;
     if (ok) {
         w.h = w.h.concat(p.hash).slice(-200);
-        shots = shots.concat(p.src).slice(-12);
+        shots = shots.concat(p.thumb).slice(-12);
         album();
         stat('tasks');
         if (st.party) {
