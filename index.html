@@ -319,6 +319,16 @@ function ruEyes() { if (ruModel)
     });
 } return ruLoading; }
 function genRus() { const h = new Date().getHours(), l = RUS.filter(x => (h >= 9 && h < 18) || !OUT.includes(x[0])), t = l[R(l.length)]; return { need: ['ru:' + t[0]], text: 'Сфотографируй ' + t[1] + '.' + (OUT.includes(t[0]) ? ' Не выходи на дорогу и не ходи без разрешения взрослых.' : '') }; }
+async function seeCloud(img, items) {
+    for (const it of items) {
+        const r = await fetch(PROXY, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ image: img, q: 'Is ' + it + ' clearly visible in this photo? Answer only YES or NO.' }) });
+        if (!r.ok)
+            throw { code: r.status };
+        if (!/^\s*yes/i.test(String((await r.json()).text || '')))
+            return false;
+    }
+    return true;
+}
 async function seeRus(m, src, id) { const t = RUS.find(x => x[0] === id), res = await m(src, RUS.map(x => x[2]).concat(OTHER)); return res[0].label === t[2] && res[0].score > .3; }
 function genThings() { const a = R(THINGS.length); let b = R(THINGS.length - 1); if (b >= a)
     b++; const l = st.n < 2 ? [THINGS[a]] : [THINGS[a], THINGS[b]]; return { need: l.map(x => x[0]), text: 'Сфотографируй ' + l.map(x => x[1]).join(' и ') + (l.length > 1 ? ' в одном кадре.' : '.') }; }
@@ -842,7 +852,10 @@ async function next() {
         return;
     let job = null;
     const n = st.n;
-    if (!sample) {
+    if (!sample && PROXY) {
+        job = Math.random() < .35 ? genRus() : genThings();
+    }
+    else if (!sample) {
         busy = true;
         const my = run;
         show('wait', '<h2>Демон открывает глаза…</h2><p class="center mute">Загружается распознавание предметов. В первый раз это может занять до минуты, нужен интернет.</p>');
@@ -899,11 +912,19 @@ function task(note) {
         return; if (Date.now() >= st.deadline)
         return fail(); Object.assign(st, genThings()); save(); task(); });
     bag.forEach(i => on('u_' + i.id, () => use(i.id)));
-    if (st.need && !window.claude)
+    if (st.need && !window.claude && !PROXY)
         (st.need[0].indexOf('ru:') === 0 ? ruEyes : eyes)().catch(() => { });
     $('f').onchange = $('g').onchange = e => e.target.files[0] && judge(e.target.files[0]);
 }
-async function prep(file) {
+async function loadImg(file) {
+    try {
+        if (window.createImageBitmap) {
+            const bm = await createImageBitmap(file, { imageOrientation: 'from-image' });
+            if (bm && bm.width)
+                return bm;
+        }
+    }
+    catch (e) { }
     const url = URL.createObjectURL(file), im = new Image();
     im.src = url;
     try {
@@ -913,6 +934,10 @@ async function prep(file) {
     finally {
         URL.revokeObjectURL(url);
     }
+    return im;
+}
+async function prep(file) {
+    const im = await loadImg(file);
     const k = Math.min(1, 800 / Math.max(im.width, im.height)), c = document.createElement('canvas');
     c.width = Math.max(1, im.width * k | 0);
     c.height = Math.max(1, im.height * k | 0);
@@ -974,8 +999,14 @@ async function judge0(file) {
     else if (st.need) {
         const ru = st.need[0].indexOf('ru:') === 0 ? st.need[0].slice(3) : '';
         let found;
+        if (PROXY)
+            try {
+                found = (await seeCloud(p.thumb, ru ? [RUS.find(x => x[0] === ru)[2]] : st.need)) ? st.need : [];
+            }
+            catch (e) { found = null; }
         try {
-            if (ru)
+            if (found) { }
+            else if (ru)
                 found = (await seeRus(await ruEyes(), p.src, ru)) ? st.need : [];
             else {
                 const m = await eyes();
@@ -988,7 +1019,7 @@ async function judge0(file) {
             busy = false;
             st.deadline = Date.now() + left;
             save();
-            return task('Распознавание не сработало. Проверь интернет и сними ещё раз, попытка не потрачена.');
+            return task('Распознавание не сработало' + (PROXY ? '' : ' (не загрузились модели; нужен интернет или адрес Worker в PROXY)') + '. Сними ещё раз, попытка не потрачена.');
         }
         const miss = st.need.filter(c => !found.includes(c));
         ok = !miss.length;
